@@ -1,0 +1,9 @@
+rules_version = '2';
+service cloud.firestore {
+ match /databases/{database}/documents {
+  function signed(){return request.auth != null;}
+  match /users/{uid} {allow read: if signed(); allow create: if signed() && request.auth.uid == uid && request.resource.data.uid == uid; allow update: if signed() && request.auth.uid == uid && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['uid','sessionsCompleted','rating','earnings','verified','karmaPoints']); allow delete: if false;}
+  match /requests/{id} {allow read: if signed(); allow create: if signed() && request.resource.data.studentId == request.auth.uid && request.resource.data.status == 'open'; allow update: if signed() && ((resource.data.studentId == request.auth.uid && resource.data.status == 'open') || (resource.data.status == 'open' && request.resource.data.status == 'active' && request.resource.data.tutorId == request.auth.uid) || ((request.auth.uid == resource.data.studentId || request.auth.uid == resource.data.tutorId) && resource.data.status == 'active' && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['sharedNotes','notesUpdatedAt','status','completedAt']))); allow delete: if signed() && resource.data.studentId == request.auth.uid && resource.data.status == 'open';}
+  match /reviews/{id} {allow read: if signed(); allow create: if signed() && request.resource.data.studentId == request.auth.uid && request.resource.data.rating >= 1 && request.resource.data.rating <= 5; allow update,delete: if false;}
+ }
+}
