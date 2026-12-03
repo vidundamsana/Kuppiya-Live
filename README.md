@@ -24,5 +24,15 @@ After configuring `.env`, run `npm run seed` to add three sample tutor profiles 
 ## Routes
 `/` Landing · `/auth` Sign in/register · `/dashboard` Student feed · `/tutor` Tutor dashboard · `/room/:sessionId` Jitsi classroom and review.
 
+## Deploy the secure backend
+
+1. Install Firebase CLI: `npm install -g firebase-tools`.
+2. Run `firebase login` and `firebase use --add` to select the Firebase project used by your six `VITE_FIREBASE_*` values.
+3. Run `cd functions && npm install && cd ..`.
+4. Deploy trusted session actions and Firestore rules: `firebase deploy --only functions,firestore:rules`.
+5. Test tutor acceptance, student-only session completion, and review creation using two test accounts before opening the app to real users.
+
+Cloud Functions deployment requires the Firebase project to be on the Blaze (pay-as-you-go) plan. Set a budget alert in Google Cloud Billing first. The functions are deployed to `asia-south1`.
+
 ## Production limitations
-The classroom uses public `meet.jit.si`; unique room names are not access-control tokens. Use secured Jitsi and room authorization for private sessions. Priority sessions display Rs. 200 and credit Rs. 180 net on completion, but no payment gateway is connected. Do not collect payments until checkout and trusted server-side webhooks exist. Rating/earnings writes are client initiated; move these to trusted Cloud Functions and harden rules before launch. Add App Check, moderation, abuse protection, monitoring, privacy terms and retention controls. Seed data is synthetic.
+The classroom currently uses public `meet.jit.si`; random room IDs are not access-control tokens. Do not use it for confidential sessions. Configure a secured Jitsi deployment with JWT-based room authorization before production. Priority sessions display Rs. 200 and credit Rs. 180 net on completion, but no payment gateway is connected. Do not collect payments until checkout and trusted server-side webhooks exist. Tutor acceptance, session completion, reviews, and tutor metrics are now handled by trusted Cloud Functions; deploy them and the Firestore rules before launch. Add App Check, moderation, abuse protection, monitoring, privacy terms and retention controls. Seed data is synthetic.
