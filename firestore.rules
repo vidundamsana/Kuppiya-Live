@@ -1,9 +1,64 @@
 rules_version = '2';
 service cloud.firestore {
- match /databases/{database}/documents {
-  function signed(){return request.auth != null;}
-  match /users/{uid} {allow read: if signed(); allow create: if signed() && request.auth.uid == uid && request.resource.data.uid == uid; allow update: if signed() && request.auth.uid == uid && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['uid','sessionsCompleted','rating','earnings','verified','karmaPoints']); allow delete: if false;}
-  match /requests/{id} {allow read: if signed(); allow create: if signed() && request.resource.data.studentId == request.auth.uid && request.resource.data.status == 'open'; allow update: if signed() && ((resource.data.studentId == request.auth.uid && resource.data.status == 'open') || (resource.data.status == 'open' && request.resource.data.status == 'active' && request.resource.data.tutorId == request.auth.uid) || ((request.auth.uid == resource.data.studentId || request.auth.uid == resource.data.tutorId) && resource.data.status == 'active' && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['sharedNotes','notesUpdatedAt','status','completedAt']))); allow delete: if signed() && resource.data.studentId == request.auth.uid && resource.data.status == 'open';}
-  match /reviews/{id} {allow read: if signed(); allow create: if signed() && request.resource.data.studentId == request.auth.uid && request.resource.data.rating >= 1 && request.resource.data.rating <= 5; allow update,delete: if false;}
- }
+  match /databases/{database}/documents {
+    function signedIn() { return request.auth != null; }
+    function isParticipant(data) {
+      return signedIn() &&
+        (data.studentId == request.auth.uid || data.tutorId == request.auth.uid);
+    }
+
+    match /users/{uid} {
+      allow read: if signedIn();
+      allow create: if signedIn()
+        && request.auth.uid == uid
+        && request.resource.data.uid == uid
+        && request.resource.data.keys().hasOnly([
+          'uid', 'fullName', 'email', 'university', 'strongSubjects',
+          'roleMode', 'rating', 'sessionsCompleted', 'karmaPoints',
+          'earnings', 'verified'
+        ])
+        && request.resource.data.roleMode in ['student', 'tutor']
+        && request.resource.data.rating == 5
+        && request.resource.data.sessionsCompleted == 0
+        && request.resource.data.karmaPoints == 0
+        && request.resource.data.earnings == 0
+        && request.resource.data.verified == false;
+      allow update: if signedIn()
+        && request.auth.uid == uid
+        && request.resource.data.uid == uid
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'fullName', 'university', 'strongSubjects', 'roleMode'
+        ]);
+      allow delete: if false;
+    }
+
+    match /requests/{requestId} {
+      allow read: if signedIn();
+      allow create: if signedIn()
+        && request.resource.data.studentId == request.auth.uid
+        && request.resource.data.status == 'open'
+        && request.resource.data.keys().hasOnly([
+          'subject', 'topic', 'description', 'urgency', 'sessionType',
+          'studentId', 'studentName', 'university', 'duration',
+          'status', 'createdAt'
+        ])
+        && request.resource.data.sessionType in ['free', 'priority']
+        && request.resource.data.duration == 30;
+      // Only session participants may edit shared notes. All state transitions
+      // and tutor/financial fields are written by trusted Cloud Functions.
+      allow update: if isParticipant(resource.data)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'sharedNotes', 'notesUpdatedAt'
+        ]);
+      allow delete: if signedIn()
+        && resource.data.studentId == request.auth.uid
+        && resource.data.status == 'open';
+    }
+
+    match /reviews/{reviewId} {
+      allow read: if signedIn();
+      // Reviews are created by the trusted completeSession callable only.
+      allow create, update, delete: if false;
+    }
+  }
 }
