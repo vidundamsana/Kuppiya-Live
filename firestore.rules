@@ -1,63 +1,263 @@
+
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
-    function signedIn() { return request.auth != null; }
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
     function isParticipant(data) {
       return signedIn() &&
-        (data.studentId == request.auth.uid || data.tutorId == request.auth.uid);
+        (data.studentId == request.auth.uid ||
+         data.tutorId == request.auth.uid);
+    }
+
+    function isTutor() {
+      return signedIn() &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.roleMode == 'tutor';
     }
 
     match /users/{uid} {
       allow read: if signedIn();
+
       allow create: if signedIn()
         && request.auth.uid == uid
         && request.resource.data.uid == uid
         && request.resource.data.keys().hasOnly([
-          'uid', 'fullName', 'email', 'university', 'strongSubjects',
-          'roleMode', 'rating', 'sessionsCompleted', 'karmaPoints',
+          'uid', 'fullName', 'username', 'email',
+          'university', 'stream', 'strongSubjects',
+          'roleMode', 'profileComplete',
+          'rating', 'sessionsCompleted', 'karmaPoints',
           'earnings', 'verified'
         ])
         && request.resource.data.roleMode in ['student', 'tutor']
+        && request.resource.data.stream is string
+        && request.resource.data.profileComplete == false
         && request.resource.data.rating == 5
         && request.resource.data.sessionsCompleted == 0
         && request.resource.data.karmaPoints == 0
         && request.resource.data.earnings == 0
         && request.resource.data.verified == false;
+
       allow update: if signedIn()
         && request.auth.uid == uid
         && request.resource.data.uid == uid
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-          'fullName', 'university', 'strongSubjects', 'roleMode'
-        ]);
+          'fullName', 'username', 'university',
+          'stream', 'strongSubjects', 'roleMode',
+          'profileComplete', 'email'
+        ])
+        && (
+          !request.resource.data.diff(resource.data).affectedKeys().hasAny(['email'])
+          || request.resource.data.email == request.auth.token.email
+        );
+
       allow delete: if false;
     }
 
     match /requests/{requestId} {
       allow read: if signedIn();
+
       allow create: if signedIn()
         && request.resource.data.studentId == request.auth.uid
         && request.resource.data.status == 'open'
         && request.resource.data.keys().hasOnly([
-          'subject', 'topic', 'description', 'urgency', 'sessionType',
-          'studentId', 'studentName', 'university', 'duration',
+          'subject', 'topic', 'description', 'urgency',
+          'sessionType', 'studentId', 'studentName',
+          'university', 'stream', 'duration',
           'status', 'createdAt'
         ])
         && request.resource.data.sessionType in ['free', 'priority']
         && request.resource.data.duration == 30;
-      // Only session participants may edit shared notes. All state transitions
-      // and tutor/financial fields are written by trusted Cloud Functions.
-      allow update: if isParticipant(resource.data)
-        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-          'sharedNotes', 'notesUpdatedAt'
-        ]);
+
+      allow update: if
+
+        // Shared notes: original student or assigned tutor
+        (
+          isParticipant(resource.data)
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'sharedNotes', 'notesUpdatedAt'
+          ])
+        )
+
+        ||
+
+        // Tutor proposes the first schedule         // Tutor claims a request to start schedule chat
+        (
+          isTutor()
+          && resource.data.status == 'open'
+          && request.resource.data.status == 'awaiting_confirmation'
+          && request.resource.data.tutorId == request.auth.uid
+          && request.resource.data.tutorName is string
+          && request.resource.data.jitsiRoomId is string
+          && request.resource.data.sessionDuration in [0, 30, 45, 60, 90, 120]
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'status', 'tutorId', 'tutorName',
+            'jitsiRoomId', 'sessionDuration'
+          ])
+        )
+
+        ||
+        (
+          isTutor()
+          && resource.data.status == 'open'
+          && request.resource.data.status == 'awaiting_confirmation'
+          && request.resource.data.tutorId == request.auth.uid
+          && request.resource.data.tutorName is string
+          && request.resource.data.jitsiRoomId is string
+          && request.resource.data.proposedAt is timestamp
+          && request.resource.data.proposedBy == request.auth.uid
+          && request.resource.data.sessionDuration in [0, 30, 45, 60, 90, 120]
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'status', 'tutorId', 'tutorName', 'jitsiRoomId',
+            'proposedAt', 'proposedBy', 'sessionDuration'
+          ])
+        )
+
+        ||
+
+        // Chat participants propose or change a session time
+        (
+          isParticipant(resource.data)
+          && resource.data.status == 'awaiting_confirmation'
+          && request.resource.data.status == 'awaiting_confirmation'
+          && request.resource.data.proposedAt is timestamp
+          && request.resource.data.proposedBy == request.auth.uid
+          && request.resource.data.sessionDuration in [0, 30, 45, 60, 90, 120]
+          && (
+            !resource.data.keys().hasAny(['proposedBy'])
+            || resource.data.proposedBy != request.auth.uid
+          )
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'proposedAt', 'proposedBy', 'sessionDuration'
+          ])
+        )
+
+        ||
+
+
+        // Original student confirms tutor's proposed time
+        (
+          signedIn()
+          && resource.data.studentId == request.auth.uid
+          && resource.data.status == 'awaiting_confirmation'
+          && resource.data.proposedBy == resource.data.tutorId
+          && request.resource.data.status == 'scheduled'
+          && request.resource.data.scheduledAt == resource.data.proposedAt
+          && request.resource.data.confirmedAt == request.time
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'status', 'scheduledAt', 'confirmedAt'
+          ])
+        )
+
+        ||
+
+        // Original student suggests another time
+        (
+          signedIn()
+          && resource.data.studentId == request.auth.uid
+          && resource.data.status == 'awaiting_confirmation'
+          && resource.data.proposedBy == resource.data.tutorId
+          && request.resource.data.status == 'awaiting_confirmation'
+          && request.resource.data.proposedAt is timestamp
+          && request.resource.data.proposedBy == request.auth.uid
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'proposedAt', 'proposedBy'
+          ])
+        )
+
+        ||
+
+        // Tutor confirms the student's suggested time
+        (
+          isTutor()
+          && resource.data.tutorId == request.auth.uid
+          && resource.data.status == 'awaiting_confirmation'
+          && resource.data.proposedBy == resource.data.studentId
+          && request.resource.data.status == 'scheduled'
+          && request.resource.data.scheduledAt == resource.data.proposedAt
+          && request.resource.data.confirmedAt == request.time
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'status', 'scheduledAt', 'confirmedAt'
+          ])
+        )
+
+        ||
+
+        // Assigned tutor starts a scheduled session
+        (
+          isTutor()
+          && resource.data.tutorId == request.auth.uid
+          && resource.data.status == 'scheduled'
+          && request.resource.data.status == 'active'
+          && request.resource.data.startedAt == request.time
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'status', 'startedAt'
+          ])
+        )
+
+        ||
+	        // Original student can edit topic and description before tutor claims request
+        (
+          signedIn()
+          && resource.data.studentId == request.auth.uid
+          && resource.data.status == 'open'
+          && request.resource.data.status == 'open'
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'topic', 'description'
+          ])
+          && request.resource.data.topic is string
+          && request.resource.data.topic.size() > 0
+          && request.resource.data.topic.size() <= 120
+          && request.resource.data.description is string
+          && request.resource.data.description.size() > 0
+          && request.resource.data.description.size() <= 2000
+        )
+
+        ||
+
+        // Only assigned tutor can end an active session
+        (
+          signedIn()
+          && resource.data.tutorId == request.auth.uid
+          && resource.data.status == 'active'
+          && request.resource.data.status == 'completed'
+          && request.resource.data.endedAt == request.time
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'status', 'endedAt'
+          ])
+        );
+
       allow delete: if signedIn()
         && resource.data.studentId == request.auth.uid
         && resource.data.status == 'open';
     }
+    match /requests/{requestId}/messages/{messageId} {
+      function isChatParticipant() {
+        let requestData = get(
+          /databases/$(database)/documents/requests/$(requestId)
+        ).data;
 
+        return signedIn() &&
+          (requestData.studentId == request.auth.uid ||
+           requestData.tutorId == request.auth.uid);
+      }
+
+      allow read: if isChatParticipant();
+
+      allow create: if isChatParticipant()
+        && request.resource.data.senderId == request.auth.uid
+        && request.resource.data.senderName is string
+        && request.resource.data.text is string
+        && request.resource.data.text.size() > 0
+        && request.resource.data.text.size() <= 2000
+        && request.resource.data.createdAt == request.time;
+
+      allow update, delete: if false;
+    }
     match /reviews/{reviewId} {
       allow read: if signedIn();
-      // Reviews are created by the trusted completeSession callable only.
       allow create, update, delete: if false;
     }
   }

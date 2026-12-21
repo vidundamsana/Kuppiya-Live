@@ -1,1 +1,226 @@
-import{createContext,useContext,useEffect,useState}from'react';import{onAuthStateChanged,createUserWithEmailAndPassword,signInWithEmailAndPassword,signInWithPopup,signOut,updateProfile}from'firebase/auth';import{doc,getDoc,setDoc}from'firebase/firestore';import{auth,db,googleProvider}from'../firebase/config';const C=createContext(null);export const useAuth=()=>useContext(C);export function AuthProvider({children}){const[user,U]=useState(null),[profile,P]=useState(null),[loading,L]=useState(true);useEffect(()=>onAuthStateChanged(auth,async u=>{U(u);if(u){const s=await getDoc(doc(db,'users',u.uid));P(s.exists()?s.data():null)}else P(null);L(false)}),[]);const ensure=async(u,d={})=>{const r=doc(db,'users',u.uid),s=await getDoc(r);if(!s.exists()){const p={uid:u.uid,fullName:u.displayName||d.fullName||'Student',email:u.email||'',university:d.university||'Other',strongSubjects:d.strongSubjects||[],roleMode:d.roleMode||'student',rating:5,sessionsCompleted:0,karmaPoints:0,earnings:0,verified:false};await setDoc(r,p);P(p)}else P(s.data())};const signup=async d=>{const x=await createUserWithEmailAndPassword(auth,d.email,d.password);await updateProfile(x.user,{displayName:d.fullName});await ensure(x.user,d)};const google=async()=>{const x=await signInWithPopup(auth,googleProvider);await ensure(x.user)};return <C.Provider value={{user,profile,loading,signup,signin:(e,p)=>signInWithEmailAndPassword(auth,e,p),google,logout:()=>signOut(auth)}}>{children}</C.Provider>}
+
+import { createContext, useContext, useEffect, useState } from 'react';
+import {
+  onAuthStateChanged,
+  createUserWithEmailAndPassword,
+  signInWithEmailAndPassword,
+  signInWithPopup,
+  signOut,
+  updateProfile,
+  updateEmail,
+  updatePassword,
+  EmailAuthProvider,
+  reauthenticateWithCredential,
+  reauthenticateWithPopup
+} from 'firebase/auth';
+
+import {
+  doc,
+  getDoc,
+  setDoc,
+  updateDoc
+} from 'firebase/firestore';
+
+import { auth, db, googleProvider } from '../firebase/config';
+
+const C = createContext(null);
+export const useAuth = () => useContext(C);
+
+export function AuthProvider({ children }) {
+  const [user, U] = useState(null);
+  const [profile, P] = useState(null);
+  const [loading, L] = useState(true);
+
+  useEffect(() => {
+    return onAuthStateChanged(auth, async u => {
+      try {
+        U(u);
+
+        if (u) {
+          const s = await getDoc(doc(db, 'users', u.uid));
+          P(s.exists() ? s.data() : null);
+        } else {
+          P(null);
+        }
+      } catch (e) {
+        console.error('Profile loading error:', e);
+        P(null);
+      } finally {
+        L(false);
+      }
+    });
+  }, []);
+
+ 
+const ensure = async (u, d = {}) => {
+  const r = doc(db, 'users', u.uid);
+  const s = await getDoc(r);
+
+  if (!s.exists()) {
+    const p = {
+      uid: u.uid,
+      fullName: u.displayName || d.fullName || 'Student',
+      username: d.username || u.displayName || 'student',
+      email: u.email || '',
+      university: d.university || 'Other',
+      stream: d.stream || '',
+      strongSubjects: d.strongSubjects || [],
+      roleMode: d.roleMode || 'student',
+      profileComplete: false,
+      rating: 5,
+      sessionsCompleted: 0,
+      karmaPoints: 0,
+      earnings: 0,
+      verified: false
+    };
+
+    await setDoc(r, p);
+    P(p);
+  } else {
+    // Existing account role is NEVER changed during login.
+    P(s.data());
+  }
+};
+
+const switchRole = async (nextRole) => {
+  if (!auth.currentUser) {
+    throw new Error('Please login again.');
+  }
+
+  if (!['student', 'tutor'].includes(nextRole)) {
+    throw new Error('Invalid role.');
+  }
+
+  const r = doc(db, 'users', auth.currentUser.uid);
+
+  await updateDoc(r, {
+    roleMode: nextRole
+  });
+
+  P(prev => ({
+    ...prev,
+    roleMode: nextRole
+  }));
+};
+const saveProfile = async data => {
+  if (!auth.currentUser) throw new Error('Please login again.');
+
+  const r = doc(db, 'users', auth.currentUser.uid);
+
+  const updated = {
+    fullName: data.fullName,
+    username: data.username,
+    university: data.university,
+    strongSubjects: data.strongSubjects || [],
+    profileComplete: true
+  };
+
+  await updateDoc(r, updated);
+
+  P(prev => ({ ...prev, ...updated }));
+};
+  const changeEmail = async (newEmail, currentPassword) => {
+    const u = auth.currentUser;
+
+    if (!u) throw new Error('Please login again.');
+
+    const hasPassword = u.providerData.some(
+      p => p.providerId === 'password'
+    );
+
+    const hasGoogle = u.providerData.some(
+      p => p.providerId === 'google.com'
+    );
+
+    if (hasPassword) {
+      if (!currentPassword) {
+        throw new Error('Please enter your current password.');
+      }
+
+      const credential = EmailAuthProvider.credential(
+        u.email,
+        currentPassword
+      );
+
+      await reauthenticateWithCredential(u, credential);
+    } else if (hasGoogle) {
+      await reauthenticateWithPopup(u, googleProvider);
+    } else {
+      throw new Error('This account cannot change its email here.');
+    }
+
+    await updateEmail(u, newEmail);
+
+    await updateDoc(doc(db, 'users', u.uid), {
+      email: newEmail
+    });
+
+    P(prev => prev ? { ...prev, email: newEmail } : prev);
+  };
+
+  const changePassword = async (currentPassword, newPassword) => {
+    const u = auth.currentUser;
+
+    if (!u) throw new Error('Please login again.');
+
+    const hasPassword = u.providerData.some(
+      p => p.providerId === 'password'
+    );
+
+    if (!hasPassword) {
+      throw new Error(
+        'This account uses Google sign-in. Change your password through your Google Account.'
+      );
+    }
+
+    const credential = EmailAuthProvider.credential(
+      u.email,
+      currentPassword
+    );
+
+    await reauthenticateWithCredential(u, credential);
+    await updatePassword(u, newPassword);
+  };
+
+  const signup = async d => {
+    const x = await createUserWithEmailAndPassword(
+      auth,
+      d.email,
+      d.password
+    );
+
+    await updateProfile(x.user, {
+      displayName: d.fullName
+    });
+
+    await ensure(x.user, d);
+  };
+
+ const signin = async (e, p) => {
+  const x = await signInWithEmailAndPassword(auth, e, p);
+  await ensure(x.user);
+};
+
+  const google = async roleMode => {
+    const x = await signInWithPopup(auth, googleProvider);
+    await ensure(x.user, { roleMode });
+  };
+
+  return (
+    <C.Provider value={{
+      user,
+      profile,
+      loading,
+      signup,
+      signin,
+      google,
+      switchRole,
+      saveProfile,
+      changeEmail,
+      changePassword,
+      logout: () => signOut(auth)
+    }}>
+      {children}
+    </C.Provider>
+  );
+}
