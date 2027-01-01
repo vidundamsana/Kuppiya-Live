@@ -4,7 +4,7 @@ import {
 } from 'react-router-dom';
 import {
   collection, doc, onSnapshot, query, where, orderBy, limit,
-  updateDoc, serverTimestamp, addDoc, writeBatch
+  updateDoc, serverTimestamp, addDoc, writeBatch, setDoc
 } from 'firebase/firestore';
 import {
   Search, Plus, Clock3, Star, Video, Users, BookOpen,
@@ -12,7 +12,6 @@ import {
 } from 'lucide-react';
 import { useAuth } from './context/AuthContext';
 import { db } from './firebase/config';
-import { JitsiMeeting } from '@jitsi/react-sdk';
 
 const subjects = [
   'Computing & IT', 'Engineering', 'Management',
@@ -951,6 +950,107 @@ function Dashboard() {
   );
 }
 
+// Normalize a copied Google Meet URL and reject links to any other site.
+function normalizeMeetLink(value) {
+  try {
+    const url = new URL(value.trim());
+    if (url.origin !== 'https://meet.google.com' || url.username || url.password) return '';
+    const match = url.pathname.match(/^\/([a-z]{3}-[a-z]{4}-[a-z]{3})\/?$/);
+    return match ? 'https://meet.google.com/' + match[1] : '';
+  } catch {
+    return '';
+  }
+}
+
+function GoogleMeetRoom({ requestId, isTutor }) {
+  const [meeting, setMeeting] = useState('');
+  const [draft, setDraft] = useState('');
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [readError, setReadError] = useState('');
+  const [saveError, setSaveError] = useState('');
+  const meetingRef = useMemo(
+    () => doc(db, 'requests', requestId, 'privateMeeting', 'googleMeet'),
+    [requestId]
+  );
+
+  useEffect(() => {
+    setLoading(true);
+    setMeeting('');
+    setDraft('');
+    setReadError('');
+    setSaveError('');
+    return onSnapshot(meetingRef, snapshot => {
+      const link = snapshot.exists() ? normalizeMeetLink(snapshot.data().url || '') : '';
+      setMeeting(link);
+      setLoading(false);
+      setReadError('');
+    }, error => {
+      setMeeting('');
+      setLoading(false);
+      setReadError('Could not load meeting link: ' + error.message);
+    });
+  }, [meetingRef]);
+
+  const saveMeeting = async event => {
+    event.preventDefault();
+    if (!isTutor || saving || loading || readError) return;
+    const url = normalizeMeetLink(draft);
+    if (!url) {
+      setSaveError('Paste a valid Google Meet link, e.g. https://meet.google.com/abc-defg-hij');
+      return;
+    }
+    setSaving(true);
+    setSaveError('');
+    try {
+      await setDoc(meetingRef, { url, updatedAt: serverTimestamp() });
+      setDraft('');
+    } catch (error) {
+      setSaveError('Could not save meeting link: ' + error.message);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <section className='card' style={{ minWidth: 0, alignSelf: 'start' }}>
+      <h2><Video /> Google Meet classroom</h2>
+      {isTutor && (
+        <>
+          <p>Create a meeting for later in Google Meet, copy the link and paste it below.</p>
+          <a className='btn secondary' href='https://meet.google.com/'
+             target='_blank' rel='noopener noreferrer'>Create Google Meet</a>
+          <form onSubmit={saveMeeting} style={{ marginTop: 16 }}>
+            <label>
+              {meeting ? 'Replace meeting link' : 'Google Meet link'}
+              <input type='url' value={draft} onChange={e => setDraft(e.target.value)}
+                placeholder='https://meet.google.com/abc-defg-hij' required />
+            </label>
+            <button className='btn' type='submit'
+              disabled={saving || loading || Boolean(readError)}>
+              {saving ? 'Saving...' : 'Share Meeting Link'}
+            </button>
+          </form>
+          {saveError && <p role='alert'>{saveError}</p>}
+        </>
+      )}
+      {loading && <p>Checking for meeting link...</p>}
+      {readError && <p role='alert'>{readError}</p>}
+      {!loading && !readError && (meeting ? (
+        <div style={{ marginTop: 20 }}>
+          <p>Meeting is ready.</p>
+          <a className='btn full' href={meeting} target='_blank' rel='noopener noreferrer'>
+            <Video /> Join Google Meet
+          </a>
+          <p style={{ marginTop: 12 }}>Google Meet opens in a new tab. Keep this page open for your timer and notes.</p>
+        </div>
+      ) : (
+        <p>{isTutor ? 'Share the meeting link to enable joining.' : 'Waiting for your tutor to share the meeting link...'}</p>
+      ))}
+    </section>
+  );
+}
+
 function Room() {
   const { sessionId: id } = useParams();
   const { user } = useAuth();
@@ -977,7 +1077,7 @@ function Room() {
     return () => clearInterval(timer);
   }, [s?.startedAt, s?.sessionDuration]);
   const finish = async () => {
-    if (!s || s.status !== 'active' || ending) return;
+    if (!s || s.status !== 'active' || user.uid !== s.tutorId || ending) return;
     if (!window.confirm('Are you sure you want to end this Kuppiya?')) return;
     E(true);
     try {
@@ -990,6 +1090,9 @@ function Room() {
   };
   if (loading) return <><Header /><main className='wrap app'>Loading room...</main></>;
   if (!s) return <><Header /><main className='wrap app'>Session not found.</main></>;
+  if (user.uid !== s.studentId && user.uid !== s.tutorId) {
+    return <><Header /><main className='wrap app'>You are not a participant in this session.</main></>;
+  }
   const unlimited = Number(s.sessionDuration) === 0;
   const completed = s.status === 'completed';
   return (
@@ -998,34 +1101,12 @@ function Room() {
       {completed && <p className='card'>This Kuppiya has ended.</p>}
       <div className='room'>
         
-{!completed && (
-  <JitsiMeeting
-    domain="meet.jit.si"
-    roomName={s.jitsiRoomId || 'KuppiyaLive-' + id}
-    configOverwrite={{
-      prejoinPageEnabled: false,
-      startWithAudioMuted: false,
-      startWithVideoMuted: false,
-      disableDeepLinking: true
-    }}
-    interfaceConfigOverwrite={{
-      SHOW_JITSI_WATERMARK: false,
-      SHOW_BRAND_WATERMARK: false,
-      MOBILE_APP_PROMO: false
-    }}
-    userInfo={{
-      displayName: user.displayName || user.email?.split('@')[0] || 'Kuppiya User'
-    }}
-    getIFrameRef={(iframeRef) => {
-      iframeRef.style.width = '100%';
-      iframeRef.style.height = '600px';
-      iframeRef.style.border = '0';
-    }}
-    onReadyToClose={() => {
-      console.log('Kuppiya meeting closed');
-    }}
-  />
-)}
+        {s.status === 'active' && (
+          <GoogleMeetRoom key={id} requestId={id} isTutor={user.uid === s.tutorId} />
+        )}
+        {s.status !== 'active' && !completed && (
+          <article className='card'>The session has not started yet.</article>
+        )}
 
         <aside className='card'>
           <h2>Session details</h2>
