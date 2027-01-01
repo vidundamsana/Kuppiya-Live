@@ -4,7 +4,7 @@ import {
 } from 'react-router-dom';
 import {
   collection, doc, onSnapshot, query, where, orderBy, limit,
-  updateDoc, serverTimestamp, addDoc
+  updateDoc, serverTimestamp, addDoc, writeBatch
 } from 'firebase/firestore';
 import {
   Search, Plus, Clock3, Star, Video, Users, BookOpen,
@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import { useAuth } from './context/AuthContext';
 import { db } from './firebase/config';
+import { JitsiMeeting } from '@jitsi/react-sdk';
 
 const subjects = [
   'Computing & IT', 'Engineering', 'Management',
@@ -996,8 +997,36 @@ function Room() {
       <h1>{s.topic || 'Live Kuppiya'}</h1>
       {completed && <p className='card'>This Kuppiya has ended.</p>}
       <div className='room'>
-        {!completed && <iframe title='Jitsi live classroom' allow='camera; microphone; fullscreen; display-capture; autoplay'
-          src={'https://meet.jit.si/' + encodeURIComponent(s.jitsiRoomId || 'KuppiyaLive-' + id) + '#config.prejoinPageEnabled=false'} />}
+        
+{!completed && (
+  <JitsiMeeting
+    domain="meet.jit.si"
+    roomName={s.jitsiRoomId || 'KuppiyaLive-' + id}
+    configOverwrite={{
+      prejoinPageEnabled: false,
+      startWithAudioMuted: false,
+      startWithVideoMuted: false,
+      disableDeepLinking: true
+    }}
+    interfaceConfigOverwrite={{
+      SHOW_JITSI_WATERMARK: false,
+      SHOW_BRAND_WATERMARK: false,
+      MOBILE_APP_PROMO: false
+    }}
+    userInfo={{
+      displayName: user.displayName || user.email?.split('@')[0] || 'Kuppiya User'
+    }}
+    getIFrameRef={(iframeRef) => {
+      iframeRef.style.width = '100%';
+      iframeRef.style.height = '600px';
+      iframeRef.style.border = '0';
+    }}
+    onReadyToClose={() => {
+      console.log('Kuppiya meeting closed');
+    }}
+  />
+)}
+
         <aside className='card'>
           <h2>Session details</h2>
           <h1>{unlimited ? 'Unlimited Session' : `${String(Math.floor(secs / 60)).padStart(2, '0')}:${String(secs % 60).padStart(2, '0')}`}</h1>
@@ -1128,10 +1157,17 @@ const startSession = async r => {
   B(r.id);
 
   try {
+    console.log('START DEBUG:', {
+  authUid: user?.uid,
+  tutorId: r.tutorId,
+  status: r.status,
+  requestId: r.id,
+  roleMode: profile?.roleMode
+});
     await updateDoc(doc(db, 'requests', r.id), {
-      status: 'active',
-      startedAt: serverTimestamp()
-    });
+  status: 'active',
+  startedAt: serverTimestamp()
+});
 
     nav('/room/' + r.id);
   } catch (e) {
@@ -1349,17 +1385,613 @@ const startSession = async r => {
 }
 
 
+
+function AdminDashboard() {
+  const { user, adminInfo, isAdmin, isSuperAdmin } = useAuth();
+
+  const [tutors, setTutors] = useState([]);
+  const [history, setHistory] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [historyLoading, setHistoryLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [historyError, setHistoryError] = useState('');
+  const [selectedTutor, setSelectedTutor] = useState('');
+const [creditAmount, setCreditAmount] = useState(10);
+const [creditReason, setCreditReason] = useState('');
+const [creditBusy, setCreditBusy] = useState(false);
+
+  useEffect(() => {
+    if (!isAdmin || !user) return;
+
+    const tutorQuery = query(
+      collection(db, 'users'),
+      where('roleMode', '==', 'tutor')
+    );
+
+    const historyQuery = query(
+      collection(db, 'adminCreditAdjustments'),
+      orderBy('createdAt', 'desc'),
+      limit(20)
+    );
+
+    const unsubTutors = onSnapshot(
+      tutorQuery,
+      snapshot => {
+        setTutors(snapshot.docs.map(d => ({
+          id: d.id,
+          ...d.data()
+        })));
+        setLoading(false);
+        setError('');
+      },
+      e => {
+        console.error('ADMIN TUTOR ERROR:', e);
+        setError(e.message);
+        setLoading(false);
+      }
+    );
+
+    const unsubHistory = onSnapshot(
+      historyQuery,
+      snapshot => {
+        setHistory(snapshot.docs.map(d => ({
+          id: d.id,
+          ...d.data()
+        })));
+        setHistoryLoading(false);
+        setHistoryError('');
+      },
+      e => {
+        console.error('ADMIN HISTORY ERROR:', e);
+        setHistoryError(e.message);
+        setHistoryLoading(false);
+      }
+    );
+
+    return () => {
+      unsubTutors();
+      unsubHistory();
+    };
+  }, [isAdmin, user]);
+
+  const available = tutors.reduce(
+    (sum, t) => sum + Number(t.creditBalance || 0), 0
+  );
+
+  const used = tutors.reduce(
+    (sum, t) => sum + Number(t.creditsUsed || 0), 0
+  );
+
+  const purchased = tutors.reduce(
+    (sum, t) => sum + Number(t.creditsPurchased || 0), 0
+  );
+
+  const adminAdded = tutors.reduce(
+    (sum, t) => sum + Number(t.creditsAdminGranted || 0), 0
+  );
+
+  const commission = tutors.reduce(
+    (sum, t) => sum + Number(t.commissionDue || 0), 0
+  );
+
+  const money = value =>
+    'Rs. ' + Number(value || 0).toLocaleString('en-LK');
+
+  const dateText = value => {
+    const date = value?.toDate
+      ? value.toDate()
+      : value ? new Date(value) : null;
+
+    return date && !Number.isNaN(date.getTime())
+      ? date.toLocaleString()
+      : 'Date unavailable';
+  };
+
+  const addTutorCredits = async () => {
+    if (!isAdmin || !user || creditBusy) return;
+
+    const tutor = tutors.find(t => t.id === selectedTutor);
+    const amount = Number(creditAmount);
+    const reason = creditReason.trim();
+
+    if (!tutor) {
+      alert('Please select a tutor.');
+      return;
+    }
+    if (!Number.isInteger(amount) || amount < 1 || amount > 100) {
+      alert('Credits must be between 1 and 100.');
+      return;
+    }
+    if (reason.length < 3 || reason.length > 200) {
+      alert('Please enter a reason between 3 and 200 characters.');
+      return;
+    }
+    if (!window.confirm(`Add ${amount} credits to ${tutor.fullName || tutor.email}?`)) return;
+
+    setCreditBusy(true);
+    try {
+      const before = Number(tutor.creditBalance || 0);
+      const after = before + amount;
+      const adjustmentRef = doc(collection(db, 'adminCreditAdjustments'));
+      const batch = writeBatch(db);
+
+      batch.update(doc(db, 'users', tutor.id), {
+        creditBalance: after,
+        creditsAdminGranted: Number(tutor.creditsAdminGranted || 0) + amount,
+        lastCreditAdjustmentId: adjustmentRef.id
+      });
+
+      batch.set(adjustmentRef, {
+        tutorId: tutor.id,
+        tutorName: tutor.fullName || tutor.username || 'Tutor',
+        tutorEmail: tutor.email || '',
+        adminUid: user.uid,
+        adminEmail: user.email || '',
+        credits: amount,
+        balanceBefore: before,
+        balanceAfter: after,
+        reason,
+        createdAt: serverTimestamp()
+      });
+
+      await batch.commit();
+      setCreditAmount(10);
+      setCreditReason('');
+      setSelectedTutor('');
+      alert('Credits successfully added!');
+    } catch (e) {
+      console.error('CREDIT GRANT ERROR:', e);
+      alert('Could not add credits: ' + e.message);
+    } finally {
+      setCreditBusy(false);
+    }
+  };
+
+  const styles = {
+    page: {
+      minHeight: '100vh',
+      background: '#17181e',
+      color: '#f1f0f7',
+      padding: '22px 16px 50px',
+      fontFamily: 'Arial, sans-serif'
+    },
+    container: {
+      maxWidth: '1250px',
+      margin: '0 auto'
+    },
+    card: {
+      background: '#202127',
+      border: '1px solid #30313d',
+      borderRadius: '15px',
+      padding: '20px',
+      minWidth: 0
+    },
+    muted: {
+      color: '#9696a5',
+      fontSize: '13px'
+    },
+    grid: {
+      display: 'grid',
+      gridTemplateColumns: 'repeat(auto-fit,minmax(190px,1fr))',
+      gap: '12px',
+      marginBottom: '20px'
+    },
+    tableWrap: {
+      overflowX: 'auto',
+      width: '100%'
+    },
+    table: {
+      width: '100%',
+      borderCollapse: 'collapse',
+      minWidth: '780px',
+      fontSize: '12px'
+    },
+    th: {
+      textAlign: 'left',
+      padding: '13px 10px',
+      color: '#a4a3b0',
+      fontSize: '10px',
+      textTransform: 'uppercase',
+      borderBottom: '1px solid #383945',
+      whiteSpace: 'nowrap'
+    },
+    td: {
+      padding: '14px 10px',
+      borderBottom: '1px solid #30313a',
+      color: '#dedde7',
+      whiteSpace: 'nowrap'
+    }
+  };
+
+  const Stat = ({ title, value, icon }) => (
+    <article style={styles.card}>
+      <div style={{
+        color: '#9879ff',
+        fontSize: '22px',
+        marginBottom: '12px'
+      }}>
+        {icon}
+      </div>
+      <div style={styles.muted}>{title}</div>
+      <h2 style={{
+        fontSize: '23px',
+        margin: '9px 0 0',
+        color: '#f4f1ff'
+      }}>
+        {value}
+      </h2>
+    </article>
+  );
+
+  return (
+    <div style={styles.page}>
+      <div style={styles.container}>
+
+        {/* Admin Header */}
+        <header style={{
+          display: 'flex',
+          justifyContent: 'space-between',
+          alignItems: 'center',
+          flexWrap: 'wrap',
+          gap: '15px',
+          marginBottom: '25px'
+        }}>
+          <div>
+            <h2 style={{ margin: 0, fontSize: '23px' }}>
+              🛡 Kuppiya Live
+              <span style={{
+                color: '#9879ff',
+                fontSize: '12px',
+                marginLeft: '12px'
+              }}>
+                Admin
+              </span>
+            </h2>
+            <p style={styles.muted}>
+              Live tutor credits and payment verification
+            </p>
+          </div>
+
+          <Link
+            to="/"
+            style={{
+              color: '#a58aff',
+              textDecoration: 'none',
+              fontSize: '12px'
+            }}
+          >
+            Back to website →
+          </Link>
+        </header>
+
+        {/* Welcome */}
+        <section style={{
+          ...styles.card,
+          marginBottom: '18px'
+        }}>
+          <h3 style={{ margin: '0 0 8px' }}>
+            Welcome, {adminInfo?.role}
+          </h3>
+          <p style={styles.muted}>{adminInfo?.email}</p>
+          <span style={{
+            color: '#a58aff',
+            fontSize: '12px'
+          }}>
+            {isSuperAdmin ? 'Super Admin' : 'Regular Admin'}
+          </span>
+        </section>
+
+        {error && (
+          <div style={{
+            ...styles.card,
+            color: '#ff8d8d',
+            marginBottom: '18px'
+          }}>
+            Tutor loading error: {error}
+          </div>
+        )}
+
+        {/* Statistics */}
+        <section style={styles.grid}>
+          <Stat
+            title="Registered tutors"
+            value={loading ? '...' : tutors.length}
+            icon="♙"
+          />
+          <Stat
+            title="Total available credits"
+            value={loading ? '...' : available.toLocaleString()}
+            icon="▣"
+          />
+          <Stat
+            title="Pending payments"
+            value="Not connected"
+            icon="◷"
+          />
+          <Stat
+            title="Commission outstanding"
+            value={loading ? '...' : money(commission)}
+            icon="▣"
+          />
+        </section>
+<section style={{
+  ...styles.card,
+  marginBottom: '18px'
+}}>
+  <h3>Add Tutor Credits</h3>
+
+  <label>Tutor</label>
+  <select
+    value={selectedTutor}
+    onChange={e => setSelectedTutor(e.target.value)}
+    style={{ width: '100%', padding: 12, marginBottom: 12 }}
+  >
+    <option value="">Select Tutor</option>
+    {tutors.map(t => (
+      <option key={t.id} value={t.id}>
+        {t.fullName || t.email}
+      </option>
+    ))}
+  </select>
+
+  <label>Credits (1–100)</label>
+  <input
+    type="number"
+    min="1"
+    max="100"
+    value={creditAmount}
+    onChange={e => setCreditAmount(e.target.value)}
+    style={{ width: '100%', padding: 12, marginBottom: 12 }}
+  />
+
+  <label>Reason</label>
+  <input
+    value={creditReason}
+    onChange={e => setCreditReason(e.target.value)}
+    placeholder="Enter reason for credit grant"
+    maxLength={200}
+    style={{ width: '100%', padding: 12, marginBottom: 15 }}
+  />
+
+  <button
+    className="btn full"
+    disabled={creditBusy || !isAdmin}
+    onClick={addTutorCredits}
+  >
+    {creditBusy ? 'Adding Credits...' : 'Add Credits'}
+  </button>
+</section>
+
+        {/* Tutor Credit Balances */}
+        <section style={{
+          ...styles.card,
+          marginBottom: '18px'
+        }}>
+          <h3>Tutor credit balances</h3>
+          <p style={styles.muted}>
+            Updates live when tutor balances change.
+          </p>
+
+          {loading ? (
+            <p>Loading tutors...</p>
+          ) : tutors.length === 0 ? (
+            <p style={styles.muted}>No tutors found.</p>
+          ) : (
+            <div style={styles.tableWrap}>
+              <table style={styles.table}>
+                <thead>
+                  <tr>
+                    {[
+                      'Tutor',
+                      'Available',
+                      'Used',
+                      'Purchased',
+                      'Admin Added',
+                      'Commission Due'
+                    ].map(x => (
+                      <th style={styles.th} key={x}>{x}</th>
+                    ))}
+                  </tr>
+                </thead>
+
+                <tbody>
+                  {tutors.map(t => (
+                    <tr key={t.id}>
+                      <td style={styles.td}>
+                        <b>{t.fullName || t.username || 'Tutor'}</b>
+                        <br />
+                        <span style={styles.muted}>{t.email}</span>
+                      </td>
+                      <td style={styles.td}>
+                        {Number(t.creditBalance || 0)}
+                      </td>
+                      <td style={styles.td}>
+                        {Number(t.creditsUsed || 0)}
+                      </td>
+                      <td style={styles.td}>
+                        {Number(t.creditsPurchased || 0)}
+                      </td>
+                      <td style={styles.td}>
+                        {Number(t.creditsAdminGranted || 0)}
+                      </td>
+                      <td style={styles.td}>
+                        {money(t.commissionDue)}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
+
+        {/* Credit Adjustment History */}
+        <section style={{
+          ...styles.card,
+          marginBottom: '18px'
+        }}>
+          <h3>Credit adjustment history</h3>
+          <p style={styles.muted}>
+            Latest 20 manual credit adjustments.
+          </p>
+
+          {historyLoading ? (
+            <p>Loading history...</p>
+          ) : historyError ? (
+            <p style={{ color: '#ff8d8d' }}>
+              History error: {historyError}
+            </p>
+          ) : history.length === 0 ? (
+            <p style={styles.muted}>No credit adjustments found.</p>
+          ) : (
+            <div style={styles.tableWrap}>
+              <table style={styles.table}>
+                <thead>
+                  <tr>
+                    {[
+                      'Date',
+                      'Tutor',
+                      'Credits Added',
+                      'Balance',
+                      'Admin',
+                      'Reason'
+                    ].map(x => (
+                      <th style={styles.th} key={x}>{x}</th>
+                    ))}
+                  </tr>
+                </thead>
+
+                <tbody>
+                  {history.map(h => (
+                    <tr key={h.id}>
+                      <td style={styles.td}>
+                        {dateText(h.createdAt)}
+                      </td>
+                      <td style={styles.td}>
+                        <b>{h.tutorName || 'Tutor'}</b>
+                        <br />
+                        <span style={styles.muted}>
+                          {h.tutorEmail}
+                        </span>
+                      </td>
+                      <td style={{
+                        ...styles.td,
+                        color: '#5de2a0'
+                      }}>
+                        +{Number(h.credits || 0)}
+                      </td>
+                      <td style={styles.td}>
+                        {Number(h.balanceBefore || 0)}
+                        {' → '}
+                        {Number(h.balanceAfter || 0)}
+                      </td>
+                      <td style={styles.td}>
+                        {h.adminEmail || 'Admin'}
+                      </td>
+                      <td style={styles.td}>
+                        {h.reason || '-'}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
+
+        {/* Payment Verification */}
+        <section style={styles.card}>
+          <div style={{
+            display: 'flex',
+            justifyContent: 'space-between',
+            flexWrap: 'wrap',
+            gap: '10px'
+          }}>
+            <h3>Payment verification</h3>
+            <span style={{
+              color: '#f6bd55',
+              fontSize: '12px'
+            }}>
+              Payment integration pending
+            </span>
+          </div>
+
+          <p style={styles.muted}>
+            Bank transfer verification will be connected
+            after the payment request structure is configured.
+          </p>
+
+          <p style={styles.muted}>
+            No payment requests are currently connected to this dashboard.
+          </p>
+        </section>
+
+        {/* Admin Information */}
+        <footer style={{
+          textAlign: 'center',
+          padding: '25px 0',
+          color: '#858493',
+          fontSize: '11px'
+        }}>
+          Kuppiya Live Admin Dashboard · {new Date().getFullYear()}
+          <br />
+          {isSuperAdmin
+            ? 'Super Admin access'
+            : 'Regular Admin access'}
+        </footer>
+
+      </div>
+    </div>
+  );
+}
+
+function AdminGuard({ children }) {
+  const {
+    user,
+    loading,
+    isAdmin,
+    adminLoading
+  } = useAuth();
+
+  if (loading || adminLoading) {
+    return <p className="wrap app">Checking Admin access...</p>;
+  }
+
+  if (!user) {
+    return <Navigate to="/auth" replace />;
+  }
+
+  if (!isAdmin) {
+    return <Navigate to="/dashboard" replace />;
+  }
+
+  return children;
+}
+
+
 export default function App() {
   return (
     <Routes>
       <Route path='/' element={<Landing />} />
+
+      <Route
+        path='/admin'
+        element={
+          <AdminGuard>
+            <AdminDashboard />
+          </AdminGuard>
+        }
+      />
+
       <Route path='/my-profile' element={<Guard><MyProfile /></Guard>} />
       <Route path='/profile' element={<Guard><ProfileSetup /></Guard>} />
       <Route path='/auth' element={<Auth />} />
       <Route path='/dashboard' element={<Guard><Dashboard /></Guard>} />
       <Route path='/tutor' element={<Guard><Tutor /></Guard>} />
       <Route path='/room/:sessionId' element={<Guard><Room /></Guard>} />
+
       <Route path='*' element={<Navigate to='/' />} />
     </Routes>
   );
+
 }

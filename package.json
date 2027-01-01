@@ -9,6 +9,7 @@
     "seed": "node scripts/seedData.js"
   },
   "dependencies": {
+    "@jitsi/react-sdk": "^1.4.4",
     "@vitejs/plugin-react": "^4.3.4",
     "firebase": "^11.0.2",
     "lucide-react": "^0.468.0",

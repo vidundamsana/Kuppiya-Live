@@ -1,21 +1,60 @@
-
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
-
     function signedIn() {
       return request.auth != null;
     }
 
     function isParticipant(data) {
       return signedIn() &&
-        (data.studentId == request.auth.uid ||
-         data.tutorId == request.auth.uid);
+        (data.studentId == request.auth.uid || data.tutorId == request.auth.uid);
     }
 
     function isTutor() {
       return signedIn() &&
         get(/databases/$(database)/documents/users/$(request.auth.uid)).data.roleMode == 'tutor';
+    }
+
+    function isAdmin() {
+      return signedIn()
+        && exists(/databases/$(database)/documents/adminDirectory/$(request.auth.uid))
+        && get(/databases/$(database)/documents/adminDirectory/$(request.auth.uid)).data.uid == request.auth.uid
+        && get(/databases/$(database)/documents/adminDirectory/$(request.auth.uid)).data.email == request.auth.token.email
+        && get(/databases/$(database)/documents/adminDirectory/$(request.auth.uid)).data.admin == true
+        && (
+          (get(/databases/$(database)/documents/adminDirectory/$(request.auth.uid)).data.role == 'Super Admin'
+            && get(/databases/$(database)/documents/adminDirectory/$(request.auth.uid)).data.superAdmin == true)
+          ||
+          (get(/databases/$(database)/documents/adminDirectory/$(request.auth.uid)).data.role == 'Admin'
+            && get(/databases/$(database)/documents/adminDirectory/$(request.auth.uid)).data.superAdmin == false)
+        );
+    }
+
+    function validAdminCreditGrant(uid) {
+      let changed = request.resource.data.diff(resource.data).affectedKeys();
+      let adjustmentId = request.resource.data.lastCreditAdjustmentId;
+      let adjustmentPath = /databases/$(database)/documents/adminCreditAdjustments/$(adjustmentId);
+      let adjustment = getAfter(adjustmentPath).data;
+      return isAdmin()
+        && resource.data.roleMode == 'tutor'
+        && changed.hasOnly(['creditBalance', 'creditsAdminGranted', 'lastCreditAdjustmentId'])
+        && changed.hasAll(['creditBalance', 'creditsAdminGranted', 'lastCreditAdjustmentId'])
+        && adjustmentId is string
+        && existsAfter(adjustmentPath)
+        && request.resource.data.creditBalance == (resource.data.creditBalance is number ? resource.data.creditBalance : 0) + adjustment.credits
+        && request.resource.data.creditsAdminGranted == (resource.data.creditsAdminGranted is number ? resource.data.creditsAdminGranted : 0) + adjustment.credits
+        && adjustment.tutorId == uid
+        && adjustment.adminUid == request.auth.uid
+        && adjustment.adminEmail == request.auth.token.email
+        && adjustment.credits is int
+        && adjustment.credits >= 1
+        && adjustment.credits <= 100
+        && adjustment.balanceBefore == (resource.data.creditBalance is number ? resource.data.creditBalance : 0)
+        && adjustment.balanceAfter == request.resource.data.creditBalance
+        && adjustment.reason is string
+        && adjustment.reason.size() >= 3
+        && adjustment.reason.size() <= 200
+        && adjustment.createdAt == request.time;
     }
 
     match /users/{uid} {
@@ -25,11 +64,9 @@ service cloud.firestore {
         && request.auth.uid == uid
         && request.resource.data.uid == uid
         && request.resource.data.keys().hasOnly([
-          'uid', 'fullName', 'username', 'email',
-          'university', 'stream', 'strongSubjects',
-          'roleMode', 'profileComplete',
-          'rating', 'sessionsCompleted', 'karmaPoints',
-          'earnings', 'verified'
+          'uid', 'fullName', 'username', 'email', 'university', 'stream',
+          'strongSubjects', 'roleMode', 'profileComplete', 'rating',
+          'sessionsCompleted', 'karmaPoints', 'earnings', 'verified'
         ])
         && request.resource.data.roleMode in ['student', 'tutor']
         && request.resource.data.stream is string
@@ -40,52 +77,70 @@ service cloud.firestore {
         && request.resource.data.earnings == 0
         && request.resource.data.verified == false;
 
-      allow update: if signedIn()
+      allow update: if (
+        signedIn()
         && request.auth.uid == uid
         && request.resource.data.uid == uid
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-          'fullName', 'username', 'university',
-          'stream', 'strongSubjects', 'roleMode',
-          'profileComplete', 'email'
+          'fullName', 'username', 'university', 'stream',
+          'strongSubjects', 'roleMode', 'profileComplete', 'email'
         ])
-        && (
-          !request.resource.data.diff(resource.data).affectedKeys().hasAny(['email'])
-          || request.resource.data.email == request.auth.token.email
-        );
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['email'])
+          || request.resource.data.email == request.auth.token.email)
+      ) || validAdminCreditGrant(uid);
 
       allow delete: if false;
     }
 
+    match /adminDirectory/{uid} {
+      allow get: if signedIn()
+        && request.auth.uid == uid
+        && resource.data.uid == uid;
+      allow list, create, update, delete: if false;
+    }
+
+    match /adminCreditAdjustments/{adjustmentId} {
+      allow read: if isAdmin();
+      allow create: if isAdmin()
+        && request.resource.data.keys().hasOnly([
+          'tutorId', 'tutorName', 'tutorEmail', 'adminUid', 'adminEmail',
+          'credits', 'balanceBefore', 'balanceAfter', 'reason', 'createdAt'
+        ])
+        && request.resource.data.tutorId is string
+        && request.resource.data.adminUid == request.auth.uid
+        && request.resource.data.adminEmail == request.auth.token.email
+        && request.resource.data.credits is int
+        && request.resource.data.credits >= 1
+        && request.resource.data.credits <= 100
+        && request.resource.data.reason is string
+        && request.resource.data.reason.size() >= 3
+        && request.resource.data.reason.size() <= 200
+        && request.resource.data.createdAt == request.time
+        && existsAfter(/databases/$(database)/documents/users/$(request.resource.data.tutorId))
+        && getAfter(/databases/$(database)/documents/users/$(request.resource.data.tutorId)).data.lastCreditAdjustmentId == adjustmentId
+        && getAfter(/databases/$(database)/documents/users/$(request.resource.data.tutorId)).data.creditBalance == request.resource.data.balanceAfter
+        && request.resource.data.balanceAfter == request.resource.data.balanceBefore + request.resource.data.credits;
+      allow update, delete: if false;
+    }
+
     match /requests/{requestId} {
       allow read: if signedIn();
-
       allow create: if signedIn()
         && request.resource.data.studentId == request.auth.uid
         && request.resource.data.status == 'open'
         && request.resource.data.keys().hasOnly([
-          'subject', 'topic', 'description', 'urgency',
-          'sessionType', 'studentId', 'studentName',
-          'university', 'stream', 'duration',
+          'subject', 'topic', 'description', 'urgency', 'sessionType',
+          'studentId', 'studentName', 'university', 'stream', 'duration',
           'status', 'createdAt'
         ])
         && request.resource.data.sessionType in ['free', 'priority']
         && request.resource.data.duration == 30;
 
       allow update: if
-
-        // Shared notes: original student or assigned tutor
-        (
-          isParticipant(resource.data)
-          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-            'sharedNotes', 'notesUpdatedAt'
-          ])
-        )
-
+        (isParticipant(resource.data)
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['sharedNotes', 'notesUpdatedAt']))
         ||
-
-        // Tutor proposes the first schedule         // Tutor claims a request to start schedule chat
-        (
-          isTutor()
+        (isTutor()
           && resource.data.status == 'open'
           && request.resource.data.status == 'awaiting_confirmation'
           && request.resource.data.tutorId == request.auth.uid
@@ -93,14 +148,10 @@ service cloud.firestore {
           && request.resource.data.jitsiRoomId is string
           && request.resource.data.sessionDuration in [0, 30, 45, 60, 90, 120]
           && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-            'status', 'tutorId', 'tutorName',
-            'jitsiRoomId', 'sessionDuration'
-          ])
-        )
-
+            'status', 'tutorId', 'tutorName', 'jitsiRoomId', 'sessionDuration'
+          ]))
         ||
-        (
-          isTutor()
+        (isTutor()
           && resource.data.status == 'open'
           && request.resource.data.status == 'awaiting_confirmation'
           && request.resource.data.tutorId == request.auth.uid
@@ -110,142 +161,83 @@ service cloud.firestore {
           && request.resource.data.proposedBy == request.auth.uid
           && request.resource.data.sessionDuration in [0, 30, 45, 60, 90, 120]
           && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-            'status', 'tutorId', 'tutorName', 'jitsiRoomId',
-            'proposedAt', 'proposedBy', 'sessionDuration'
-          ])
-        )
-
+            'status', 'tutorId', 'tutorName', 'jitsiRoomId', 'proposedAt', 'proposedBy', 'sessionDuration'
+          ]))
         ||
-
-        // Chat participants propose or change a session time
-        (
-          isParticipant(resource.data)
+        (isParticipant(resource.data)
           && resource.data.status == 'awaiting_confirmation'
           && request.resource.data.status == 'awaiting_confirmation'
           && request.resource.data.proposedAt is timestamp
           && request.resource.data.proposedBy == request.auth.uid
           && request.resource.data.sessionDuration in [0, 30, 45, 60, 90, 120]
-          && (
-            !resource.data.keys().hasAny(['proposedBy'])
-            || resource.data.proposedBy != request.auth.uid
-          )
-          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-            'proposedAt', 'proposedBy', 'sessionDuration'
-          ])
-        )
-
+          && (!resource.data.keys().hasAny(['proposedBy']) || resource.data.proposedBy != request.auth.uid)
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['proposedAt', 'proposedBy', 'sessionDuration']))
         ||
-
-
-        // Original student confirms tutor's proposed time
-        (
-          signedIn()
+        (signedIn()
           && resource.data.studentId == request.auth.uid
           && resource.data.status == 'awaiting_confirmation'
           && resource.data.proposedBy == resource.data.tutorId
           && request.resource.data.status == 'scheduled'
           && request.resource.data.scheduledAt == resource.data.proposedAt
           && request.resource.data.confirmedAt == request.time
-          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-            'status', 'scheduledAt', 'confirmedAt'
-          ])
-        )
-
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'scheduledAt', 'confirmedAt']))
         ||
-
-        // Original student suggests another time
-        (
-          signedIn()
+        (signedIn()
           && resource.data.studentId == request.auth.uid
           && resource.data.status == 'awaiting_confirmation'
           && resource.data.proposedBy == resource.data.tutorId
           && request.resource.data.status == 'awaiting_confirmation'
           && request.resource.data.proposedAt is timestamp
           && request.resource.data.proposedBy == request.auth.uid
-          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-            'proposedAt', 'proposedBy'
-          ])
-        )
-
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['proposedAt', 'proposedBy']))
         ||
-
-        // Tutor confirms the student's suggested time
-        (
-          isTutor()
+        (isTutor()
           && resource.data.tutorId == request.auth.uid
           && resource.data.status == 'awaiting_confirmation'
           && resource.data.proposedBy == resource.data.studentId
           && request.resource.data.status == 'scheduled'
           && request.resource.data.scheduledAt == resource.data.proposedAt
           && request.resource.data.confirmedAt == request.time
-          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-            'status', 'scheduledAt', 'confirmedAt'
-          ])
-        )
-
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'scheduledAt', 'confirmedAt']))
         ||
-
-        // Assigned tutor starts a scheduled session
-        (
-          isTutor()
+        (isTutor()
           && resource.data.tutorId == request.auth.uid
           && resource.data.status == 'scheduled'
           && request.resource.data.status == 'active'
           && request.resource.data.startedAt == request.time
-          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-            'status', 'startedAt'
-          ])
-        )
-
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'startedAt']))
         ||
-	        // Original student can edit topic and description before tutor claims request
-        (
-          signedIn()
+        (signedIn()
           && resource.data.studentId == request.auth.uid
           && resource.data.status == 'open'
           && request.resource.data.status == 'open'
-          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-            'topic', 'description'
-          ])
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['topic', 'description'])
           && request.resource.data.topic is string
           && request.resource.data.topic.size() > 0
           && request.resource.data.topic.size() <= 120
           && request.resource.data.description is string
           && request.resource.data.description.size() > 0
-          && request.resource.data.description.size() <= 2000
-        )
-
+          && request.resource.data.description.size() <= 2000)
         ||
-
-        // Only assigned tutor can end an active session
-        (
-          signedIn()
+        (signedIn()
           && resource.data.tutorId == request.auth.uid
           && resource.data.status == 'active'
           && request.resource.data.status == 'completed'
           && request.resource.data.endedAt == request.time
-          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-            'status', 'endedAt'
-          ])
-        );
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'endedAt']));
 
       allow delete: if signedIn()
         && resource.data.studentId == request.auth.uid
         && resource.data.status == 'open';
     }
+
     match /requests/{requestId}/messages/{messageId} {
       function isChatParticipant() {
-        let requestData = get(
-          /databases/$(database)/documents/requests/$(requestId)
-        ).data;
-
+        let requestData = get(/databases/$(database)/documents/requests/$(requestId)).data;
         return signedIn() &&
-          (requestData.studentId == request.auth.uid ||
-           requestData.tutorId == request.auth.uid);
+          (requestData.studentId == request.auth.uid || requestData.tutorId == request.auth.uid);
       }
-
       allow read: if isChatParticipant();
-
       allow create: if isChatParticipant()
         && request.resource.data.senderId == request.auth.uid
         && request.resource.data.senderName is string
@@ -253,9 +245,9 @@ service cloud.firestore {
         && request.resource.data.text.size() > 0
         && request.resource.data.text.size() <= 2000
         && request.resource.data.createdAt == request.time;
-
       allow update, delete: if false;
     }
+
     match /reviews/{reviewId} {
       allow read: if signedIn();
       allow create, update, delete: if false;

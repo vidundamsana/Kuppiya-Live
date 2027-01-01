@@ -28,28 +28,81 @@ export const useAuth = () => useContext(C);
 
 export function AuthProvider({ children }) {
   const [user, U] = useState(null);
-  const [profile, P] = useState(null);
-  const [loading, L] = useState(true);
+const [profile, P] = useState(null);
+const [loading, L] = useState(true);
+const [adminInfo, setAdminInfo] = useState(null);
+const [adminLoading, setAdminLoading] = useState(true);
 
   useEffect(() => {
-    return onAuthStateChanged(auth, async u => {
-      try {
-        U(u);
+  let active = true;
 
-        if (u) {
-          const s = await getDoc(doc(db, 'users', u.uid));
-          P(s.exists() ? s.data() : null);
-        } else {
-          P(null);
-        }
-      } catch (e) {
-        console.error('Profile loading error:', e);
-        P(null);
-      } finally {
-        L(false);
+  const unsubscribe = onAuthStateChanged(auth, async u => {
+    if (!active) return;
+
+    U(u);
+    L(false);
+    setAdminInfo(null);
+    setAdminLoading(true);
+
+    if (!u) {
+      P(null);
+      setAdminLoading(false);
+      return;
+    }
+
+    try {
+      const profileSnap = await getDoc(doc(db, 'users', u.uid));
+
+      if (active) {
+        P(profileSnap.exists() ? profileSnap.data() : null);
       }
-    });
-  }, []);
+
+      try {
+        const adminSnap = await getDoc(
+          doc(db, 'adminDirectory', u.uid)
+        );
+
+        if (adminSnap.exists()) {
+          const data = adminSnap.data();
+
+          const validAdmin =
+            data.uid === u.uid &&
+            data.email === u.email &&
+            data.admin === true &&
+            ['Admin', 'Super Admin'].includes(data.role);
+
+          if (validAdmin) {
+            setAdminInfo({
+              uid: u.uid,
+              email: u.email,
+              role: data.role,
+              isAdmin: true,
+              isSuperAdmin:
+                data.role === 'Super Admin' &&
+                data.superAdmin === true
+            });
+          }
+        }
+      } catch (adminError) {
+        console.warn(
+          'Admin verification unavailable:',
+          adminError.code
+        );
+        setAdminInfo(null);
+      }
+    } catch (e) {
+      console.error('Profile loading error:', e);
+      if (active) P(null);
+    } finally {
+      if (active) setAdminLoading(false);
+    }
+  });
+
+  return () => {
+    active = false;
+    unsubscribe();
+  };
+}, []);
 
  
 const ensure = async (u, d = {}) => {
@@ -209,8 +262,12 @@ const saveProfile = async data => {
   return (
     <C.Provider value={{
       user,
-      profile,
-      loading,
+profile,
+loading,
+adminInfo,
+isAdmin: adminInfo?.isAdmin === true,
+isSuperAdmin: adminInfo?.isSuperAdmin === true,
+adminLoading,
       signup,
       signin,
       google,
