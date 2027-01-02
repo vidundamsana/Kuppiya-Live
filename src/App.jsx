@@ -4,7 +4,7 @@ import {
 } from 'react-router-dom';
 import {
   collection, doc, onSnapshot, query, where, orderBy, limit,
-  updateDoc, serverTimestamp, addDoc, writeBatch, setDoc
+  updateDoc, serverTimestamp, addDoc, writeBatch, setDoc, runTransaction
 } from 'firebase/firestore';
 import {
   Search, Plus, Clock3, Star, Video, Users, BookOpen,
@@ -1060,6 +1060,17 @@ function Room() {
   const [secs, Q] = useState(0);
   const [loading, L] = useState(true);
   const [ending, E] = useState(false);
+  const [roomRole, setRoomRole] = useState(null);
+  useEffect(() => {
+    setRoomRole(null);
+    return onSnapshot(doc(db, 'users', user.uid), snapshot => {
+      setRoomRole(snapshot.exists() ? snapshot.data().roleMode : null);
+    }, error => {
+      setRoomRole(null);
+      console.error('ROOM ROLE ERROR:', error);
+    });
+  }, [user.uid]);
+  const isAssignedTutor = Boolean(s && s.tutorId === user.uid && roomRole === 'tutor');
   useEffect(() => {
     const unsub = onSnapshot(doc(db, 'requests', id), d => {
       if (d.exists()) { S({ id: d.id, ...d.data() }); N(d.data().sharedNotes || ''); }
@@ -1077,12 +1088,45 @@ function Room() {
     return () => clearInterval(timer);
   }, [s?.startedAt, s?.sessionDuration]);
   const finish = async () => {
-    if (!s || s.status !== 'active' || user.uid !== s.tutorId || ending) return;
-    if (!window.confirm('Are you sure you want to end this Kuppiya?')) return;
+    if (!s || s.status !== 'active' || !isAssignedTutor || ending) return;
+    if (!window.confirm('End this Kuppiya and use 1 session credit?')) return;
     E(true);
     try {
-      await updateDoc(doc(db, 'requests', id), { status: 'completed', endedAt: serverTimestamp() });
-      nav(user.uid === s.studentId ? '/dashboard' : '/tutor');
+      const requestRef = doc(db, 'requests', id);
+      const tutorRef = doc(db, 'users', user.uid);
+      await runTransaction(db, async tx => {
+        const sessionSnap = await tx.get(requestRef);
+        const tutorSnap = await tx.get(tutorRef);
+        if (!sessionSnap.exists() || !tutorSnap.exists()) {
+          throw new Error('Session or tutor profile not found.');
+        }
+        const session = sessionSnap.data();
+        const tutor = tutorSnap.data();
+        if (session.tutorId !== user.uid || tutor.roleMode !== 'tutor') throw new Error('Only the assigned tutor in Tutor Mode can end this session.');
+        if (session.status === 'completed') return;
+        if (session.status !== 'active') throw new Error('This session is not active.');
+        const balance = tutor.creditBalance ?? 0;
+        const used = tutor.creditsUsed ?? 0;
+        if (!Number.isSafeInteger(balance) || balance < 1) {
+          throw new Error('Not enough credits. Ask an administrator to add a credit before ending this session.');
+        }
+        if (!Number.isSafeInteger(used) || used < 0) throw new Error('Invalid used credit count.');
+        if (tutor.activeCreditSessionId && tutor.activeCreditSessionId !== id) {
+          throw new Error('End your other active session first.');
+        }
+        tx.update(tutorRef, {
+          creditBalance: balance - 1,
+          creditsUsed: used + 1,
+          activeCreditSessionId: '',
+          lastCreditSessionId: id
+        });
+        tx.update(requestRef, {
+          status: 'completed',
+          endedAt: serverTimestamp(),
+          creditsCharged: 1
+        });
+      });
+      nav('/tutor');
     } catch (e) {
       console.error('END SESSION ERROR:', e);
       alert('Could not end session: ' + e.message);
@@ -1102,7 +1146,7 @@ function Room() {
       <div className='room'>
         
         {s.status === 'active' && (
-          <GoogleMeetRoom key={id} requestId={id} isTutor={user.uid === s.tutorId} />
+          <GoogleMeetRoom key={id} requestId={id} isTutor={isAssignedTutor} />
         )}
         {s.status !== 'active' && !completed && (
           <article className='card'>The session has not started yet.</article>
@@ -1111,14 +1155,17 @@ function Room() {
         <aside className='card'>
           <h2>Session details</h2>
           <h1>{unlimited ? 'Unlimited Session' : `${String(Math.floor(secs / 60)).padStart(2, '0')}:${String(secs % 60).padStart(2, '0')}`}</h1>
-          {!unlimited && secs === 0 && s.status === 'active' && <p>Time reached — session continues until someone ends it.</p>}
+          {!unlimited && secs === 0 && s.status === 'active' && <p>Time reached — session continues until the assigned tutor ends it.</p>}
           <p>Student: {s.studentName}</p><p>Tutor: {s.tutorName}</p>
           <p>Duration: {unlimited ? 'Unlimited' : `${s.sessionDuration || 60} minutes`}</p>
-          {s.status === 'active' && user.uid === s.tutorId && (
+          {s.status === 'active' && isAssignedTutor && (
   <button className='btn full' onClick={finish} disabled={ending}>
     {ending ? 'Ending...' : 'End Kuppiya'}
   </button>
 )}
+          {s.status === 'active' && !isAssignedTutor && (
+            <p>Only the assigned tutor can end this Kuppiya.</p>
+          )}
           <h3><FileText /> Shared Notes & Links</h3>
           <textarea value={notes} disabled={completed} onChange={e => {
             const value = e.target.value; N(value);
@@ -1141,6 +1188,34 @@ function Tutor() {
   const [chatRequestId, setChatRequestId] = useState('');
   const [durationChoice, D] = useState(60);
   const nav = useNavigate();
+
+  const [creditInfo, setCreditInfo] = useState(null);
+  const [creditError, setCreditError] = useState('');
+
+  useEffect(() => {
+    setCreditInfo(null);
+    setCreditError('');
+    return onSnapshot(doc(db, 'users', user.uid), snapshot => {
+      if (!snapshot.exists()) {
+        setCreditError('Tutor profile not found.');
+        setCreditInfo(null);
+        return;
+      }
+      const data = snapshot.data();
+      const creditValue = value =>
+        Number.isFinite(Number(value)) ? Number(value) : 0;
+      setCreditInfo({
+        balance: creditValue(data.creditBalance),
+        used: creditValue(data.creditsUsed),
+        granted: creditValue(data.creditsAdminGranted),
+        purchased: creditValue(data.creditsPurchased)
+      });
+      setCreditError('');
+    }, error => {
+      setCreditInfo(null);
+      setCreditError('Could not load credit balance: ' + error.message);
+    });
+  }, [user.uid]);
 
   useEffect(() => {
     const a = onSnapshot(
@@ -1181,6 +1256,10 @@ function Tutor() {
 
 const proposeSchedule = async r => {
   if (busy) return;
+  if (r.studentId === user.uid) {
+    alert('You cannot accept your own request.');
+    return;
+  }
 
   B(r.id);
 
@@ -1227,29 +1306,32 @@ const proposeSchedule = async r => {
   
 const startSession = async r => {
   if (busy) return;
-
-  if (new Date(r.scheduledAt?.toDate
-    ? r.scheduledAt.toDate()
-    : r.scheduledAt) > new Date()) {
-    alert('This session is scheduled for a future time.');
+  if (sessions.some(session => session.status === 'active' && session.id !== r.id)) {
+    alert('End your current Kuppiya before starting another.');
     return;
   }
-
   B(r.id);
-
   try {
-    console.log('START DEBUG:', {
-  authUid: user?.uid,
-  tutorId: r.tutorId,
-  status: r.status,
-  requestId: r.id,
-  roleMode: profile?.roleMode
-});
-    await updateDoc(doc(db, 'requests', r.id), {
-  status: 'active',
-  startedAt: serverTimestamp()
-});
-
+    const requestRef = doc(db, 'requests', r.id);
+    const tutorRef = doc(db, 'users', user.uid);
+    await runTransaction(db, async tx => {
+      const sessionSnap = await tx.get(requestRef);
+      const tutorSnap = await tx.get(tutorRef);
+      if (!sessionSnap.exists() || !tutorSnap.exists()) throw new Error('Session or tutor profile not found.');
+      const session = sessionSnap.data();
+      const tutor = tutorSnap.data();
+      if (session.tutorId !== user.uid || tutor.roleMode !== 'tutor') throw new Error('Only the assigned tutor can start this session.');
+      if (session.status === 'active' && tutor.activeCreditSessionId === r.id) return;
+      if (session.status !== 'scheduled') throw new Error('This session is not scheduled.');
+      const time = session.scheduledAt?.toMillis?.();
+      if (!Number.isFinite(time) || time > Date.now()) throw new Error('This session is scheduled for a future time.');
+      if (!Number.isSafeInteger(tutor.creditBalance) || tutor.creditBalance < 1) {
+        throw new Error('Not enough credits. Please contact an administrator.');
+      }
+      if (tutor.activeCreditSessionId) throw new Error('End your current Kuppiya before starting another.');
+      tx.update(tutorRef, { activeCreditSessionId: r.id });
+      tx.update(requestRef, { status: 'active', startedAt: serverTimestamp() });
+    });
     nav('/room/' + r.id);
   } catch (e) {
     console.error('START SESSION ERROR:', e);
@@ -1271,8 +1353,10 @@ const startSession = async r => {
     .map(x => String(x).trim().toLowerCase());
 
   const matches = items.filter(r =>
-    !tutorSubjects.length ||
-    tutorSubjects.includes(String(r.subject || '').trim().toLowerCase())
+    r.studentId !== user.uid && (
+      !tutorSubjects.length ||
+      tutorSubjects.includes(String(r.subject || '').trim().toLowerCase())
+    )
   );
 
   const pendingSchedules = sessions.filter(
@@ -1293,6 +1377,28 @@ const startSession = async r => {
 
       <main className='wrap app'>
         <h1>Tutor Dashboard</h1>
+
+        <section style={{ marginBottom: 24 }}>
+          <h2>My Session Credits</h2>
+          <p>Each completed Kuppiya uses 1 credit. Only one session can be started at a time.</p>
+          {creditError && <p role='alert'>{creditError}</p>}
+          {!creditInfo && !creditError && <p>Loading credits...</p>}
+          {creditInfo && (
+            <div className='three stats'>
+              {[
+                ['Available Credits', creditInfo.balance],
+                ['Used Credits', creditInfo.used],
+                ['Admin Granted Credits', creditInfo.granted],
+                ['Purchased Credits', creditInfo.purchased]
+              ].map(([label, value]) => (
+                <article className='card' key={label}>
+                  <small>{label}</small>
+                  <h2>{value.toLocaleString('en-LK')}</h2>
+                </article>
+              ))}
+            </div>
+          )}
+        </section>
 
         <div className='three stats'>
           {[

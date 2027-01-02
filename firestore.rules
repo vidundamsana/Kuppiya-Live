@@ -57,6 +57,75 @@ service cloud.firestore {
         && adjustment.createdAt == request.time;
     }
 
+    function validCreditReservation(before, after, sessionId) {
+      return before.get('creditBalance', 0) is int
+        && before.get('creditBalance', 0) >= 1
+        && before.get('activeCreditSessionId', '') == ''
+        && after.activeCreditSessionId == sessionId
+        && after.diff(before).affectedKeys().hasOnly(['activeCreditSessionId']);
+    }
+
+    function validSessionCharge(before, after, sessionId) {
+      return before.get('creditBalance', 0) is int
+        && before.get('creditBalance', 0) >= 1
+        && before.get('creditsUsed', 0) is int
+        && before.get('creditsUsed', 0) >= 0
+        && before.get('activeCreditSessionId', '') in ['', sessionId]
+        && after.creditBalance == before.get('creditBalance', 0) - 1
+        && after.creditsUsed == before.get('creditsUsed', 0) + 1
+        && after.activeCreditSessionId == ''
+        && after.lastCreditSessionId == sessionId
+        && after.diff(before).affectedKeys().hasOnly([
+          'creditBalance', 'creditsUsed', 'activeCreditSessionId', 'lastCreditSessionId'
+        ]);
+    }
+
+    function validSessionReservation(uid) {
+      let sessionId = request.resource.data.activeCreditSessionId;
+      let path = /databases/$(database)/documents/requests/$(sessionId);
+      let before = get(path).data;
+      let after = getAfter(path).data;
+      return signedIn()
+        && request.auth.uid == uid
+        && resource.data.roleMode == 'tutor'
+        && validCreditReservation(resource.data, request.resource.data, sessionId)
+        && before.tutorId == uid
+        && before.status == 'scheduled'
+        && before.scheduledAt is timestamp
+        && before.scheduledAt <= request.time
+        && after.status == 'active'
+        && after.startedAt == request.time
+        && after.diff(before).affectedKeys().hasOnly(['status', 'startedAt']);
+    }
+
+    function validSessionCreditUse(uid) {
+      let sessionId = request.resource.data.lastCreditSessionId;
+      let path = /databases/$(database)/documents/requests/$(sessionId);
+      let before = get(path).data;
+      let after = getAfter(path).data;
+      return signedIn()
+        && request.auth.uid == uid
+        && resource.data.roleMode == 'tutor'
+        && validSessionCharge(resource.data, request.resource.data, sessionId)
+        && before.tutorId == uid
+        && before.status == 'active'
+        && before.get('creditsCharged', 0) == 0
+        && after.status == 'completed'
+        && after.endedAt == request.time
+        && after.creditsCharged == 1
+        && after.diff(before).affectedKeys().hasOnly(['status', 'endedAt', 'creditsCharged']);
+    }
+
+    function tutorReservationForRequest(uid, sessionId) {
+      let path = /databases/$(database)/documents/users/$(uid);
+      return validCreditReservation(get(path).data, getAfter(path).data, sessionId);
+    }
+
+    function tutorChargeForRequest(uid, sessionId) {
+      let path = /databases/$(database)/documents/users/$(uid);
+      return validSessionCharge(get(path).data, getAfter(path).data, sessionId);
+    }
+
     match /users/{uid} {
       allow read: if signedIn();
 
@@ -87,7 +156,17 @@ service cloud.firestore {
         ])
         && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['email'])
           || request.resource.data.email == request.auth.token.email)
-      ) || validAdminCreditGrant(uid);
+      )
+      || (signedIn()
+        && request.auth.uid == uid
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['activeCreditSessionId'])
+        && request.resource.data.get('activeCreditSessionId', '') != ''
+        && validSessionReservation(uid))
+      || (signedIn()
+        && request.auth.uid == uid
+        && request.resource.data.diff(resource.data).affectedKeys().hasAll(['creditBalance', 'creditsUsed', 'lastCreditSessionId'])
+        && validSessionCreditUse(uid))
+      || validAdminCreditGrant(uid);
 
       allow delete: if false;
     }
@@ -142,6 +221,7 @@ service cloud.firestore {
         ||
         (isTutor()
           && resource.data.status == 'open'
+          && resource.data.studentId != request.auth.uid
           && request.resource.data.status == 'awaiting_confirmation'
           && request.resource.data.tutorId == request.auth.uid
           && request.resource.data.tutorName is string
@@ -153,6 +233,7 @@ service cloud.firestore {
         ||
         (isTutor()
           && resource.data.status == 'open'
+          && resource.data.studentId != request.auth.uid
           && request.resource.data.status == 'awaiting_confirmation'
           && request.resource.data.tutorId == request.auth.uid
           && request.resource.data.tutorName is string
@@ -203,9 +284,12 @@ service cloud.firestore {
         (isTutor()
           && resource.data.tutorId == request.auth.uid
           && resource.data.status == 'scheduled'
+          && resource.data.scheduledAt is timestamp
+          && resource.data.scheduledAt <= request.time
           && request.resource.data.status == 'active'
           && request.resource.data.startedAt == request.time
-          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'startedAt']))
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'startedAt'])
+          && tutorReservationForRequest(request.auth.uid, requestId))
         ||
         (signedIn()
           && resource.data.studentId == request.auth.uid
@@ -219,12 +303,15 @@ service cloud.firestore {
           && request.resource.data.description.size() > 0
           && request.resource.data.description.size() <= 2000)
         ||
-        (signedIn()
+        (isTutor()
           && resource.data.tutorId == request.auth.uid
           && resource.data.status == 'active'
+          && resource.data.get('creditsCharged', 0) == 0
           && request.resource.data.status == 'completed'
           && request.resource.data.endedAt == request.time
-          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'endedAt']));
+          && request.resource.data.creditsCharged == 1
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'endedAt', 'creditsCharged'])
+          && tutorChargeForRequest(request.auth.uid, requestId));
 
       allow delete: if signedIn()
         && resource.data.studentId == request.auth.uid
